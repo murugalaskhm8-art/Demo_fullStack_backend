@@ -4,6 +4,7 @@ import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import Seller from "../models/Seller.js";
 import { protect } from "../middleware/auth.js";
+import { isEmailConfigured, sendOtpEmail } from "../utils/sendEmail.js";
 
 const router = express.Router();
 
@@ -97,8 +98,9 @@ router.post("/login", async (req, res, next) => {
 
 /* =========================================================
    POST /api/seller/forgot-password
-   Creates a 6-digit OTP. Email/SMS sending is NOT set up yet,
-   so the OTP is printed in the SERVER terminal only.
+   Creates a 6-digit OTP and emails it (Nodemailer, see utils/sendEmail.js).
+   If SMTP_USER / SMTP_PASS are missing in .env, the OTP is printed in the
+   SERVER terminal instead (development fallback).
    ========================================================= */
 router.post("/forgot-password", async (req, res, next) => {
   try {
@@ -106,7 +108,12 @@ router.post("/forgot-password", async (req, res, next) => {
     if (!EMAIL_REGEX.test(email)) return badRequest(res, { email: "Enter a valid email address." });
 
     // Same reply whether or not the email exists (prevents email guessing)
-    const reply = { message: "If this email is registered, an OTP has been generated." };
+    // (the text depends only on server settings, never on whether the email exists)
+    const reply = {
+      message: isEmailConfigured()
+        ? "If this email is registered, an OTP has been sent to it. Check your inbox and spam folder."
+        : "If this email is registered, an OTP has been generated. Email is not configured on the server: the OTP is printed in the backend terminal.",
+    };
 
     const seller = await Seller.findOne({ email }).select("+otpSentAt");
     if (!seller) return res.json(reply);
@@ -122,8 +129,23 @@ router.post("/forgot-password", async (req, res, next) => {
     seller.otpSentAt = new Date();
     await seller.save();
 
-    // TODO (later): send this by email (e.g. Nodemailer) or SMS instead of printing it.
-    console.log(`[DEV ONLY] OTP for ${email}: ${otp} (valid ${OTP_VALID_MINUTES} min)`);
+    if (isEmailConfigured()) {
+      try {
+        await sendOtpEmail(email, otp, OTP_VALID_MINUTES);
+      } catch (mailErr) {
+        // Real reason stays in the server terminal. The user only sees a safe message.
+        console.error("Could not send OTP email:", mailErr.message);
+        // Forget this OTP so the seller can press "Send OTP" again straight away
+        seller.otpHash = undefined;
+        seller.otpExpires = undefined;
+        seller.otpSentAt = undefined;
+        await seller.save();
+        return res.status(502).json({ message: "Could not send the OTP email. Please try again in a moment." });
+      }
+    } else {
+      // Development fallback: no email settings in .env
+      console.log(`[DEV ONLY] OTP for ${email}: ${otp} (valid ${OTP_VALID_MINUTES} min)`);
+    }
 
     res.json(reply);
   } catch (err) {
